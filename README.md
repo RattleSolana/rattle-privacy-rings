@@ -5,7 +5,7 @@ A ring for private SOL and USDC payments on Solana, built on Helius's
 program is written in [Rattle](https://github.com/RattleSolana/rattlec), and
 the rules it goes by are proved with Z3 on every build.
 
-**It runs on devnet, with test money only, and nobody outside has audited it.**
+**Research, currently on devnet.**
 
 This repository is the part that everyone's privacy depends on alike: the
 program, what is proved about it, and what you need to check both. The wallet
