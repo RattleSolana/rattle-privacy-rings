@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+//! rattle-ring: an anonymous ring on Helius's Privacy Rings (SPP).
+//!
+//! SPP holds the money and checks the zero-knowledge proofs. A ring is a
+//! program SPP will only act for when that program signs. This one signs
+//! only for transactions that don't give their users away: see spec.md.
+//!
+//! The data is SPP's own instruction, unchanged, so the first byte is SPP's
+//! tag. The ring checks it, then calls SPP with the same accounts and data,
+//! signing for its `ring_auth` address.
+//!
+//!    8  create ring config   [payer sw, protocol config, ring_auth w, system, SPP]
+//!   18  deposit              [tree w, depositor sw, ring_auth, SPP, asset accounts..]
+//!   19  transact             [payer sw, output tree w, SPP, system, ring_auth,
+//!                             input tree w, 2 nullifiers w, withdrawal accounts..]
+//!
+//! There is no admin: the config is created with no authority, so nobody
+//! can pause the ring or trap the notes in it.
+
+mod rattle;
+mod policy;
+
+use sol::*;
+use rattle::accounts::*;
+use rattle::cpi;
+use rattle::pda;
+
+#[error]
+enum RingError {
+    /// Not an instruction this ring signs for.
+    NotForwarded,
+    /// No instruction the ring signs for has this length.
+    WrongLength,
+    /// Not exactly the accounts the instruction takes.
+    WrongAccounts,
+    /// The pool account isn't SPP.
+    WrongPool,
+    /// The ring's address isn't where it should be.
+    WrongRingAuth,
+    /// A byte that is the same for everyone isn't.
+    Marked,
+    /// An account signs or is written that shouldn't, or the other way round.
+    WrongFlags,
+    /// Not the system program where it should be.
+    WrongSystem,
+    /// Not the pool's one tree.
+    WrongTree,
+    /// A withdrawal to the fee payer's own token account.
+    PaysThePayer,
+}
+
+/// SPP, `ring1GaLCuJnkUMVkX2JeZLTTX17wKsV4fZmPVzXANW`.
+fn pool_id() -> u64 {
+    b"\x0c\xbc\xb5\x78\xae\x61\x25\x81\x32\xee\xaf\x6a\xc1\x21\xc0\xa4\x2b\x88\xa2\xe8\x4f\xb1\x1e\x7e\x2d\x5b\xa0\xaf\xd1\x27\x31\x63".as_ptr()
+}
+
+/// The pool's tree 0, `777pvSGe5LaBd9nCczvE2FXEauiwtfGJ5XRpjKyniGor`.
+fn tree_id() -> u64 {
+    b"\x5a\xb7\x53\x29\xae\x45\xb1\xb8\xe7\x8d\x1a\x8b\x89\x72\xf8\x3c\xf2\x9a\xb6\x13\xa3\xf3\x0f\x47\x4b\x62\x07\x64\xc1\x8d\xf7\x71".as_ptr()
+}
+
+fn system_id() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}
+
+/// The most accounts any forwarded instruction has.
+const MAX: u64 = 13;
+
+// The call's tables, in the heap the standard library leaves free.
+const ADDRS: u64 = 0x3_0000_0800; // MAX * 8
+const METAS: u64 = 0x3_0000_0900; // MAX * 16
+const INFOS: u64 = 0x3_0000_0a00; // MAX * 56
+
+fn acc(i: u64) -> &mut Account {
+    Account::at(load_u64(ADDRS + 8 * i))
+}
+
+fn byte(at: u64) -> u64 {
+    load_u8(at) as u64
+}
+
+/// Whether every byte is one the policy allows at its place.
+fn unmarked(shape: u64, data: u64, len: u64, program: u64) -> bool {
+    let mut p: u64 = 0;
+    while p < len {
+        if !policy::byte_ok(policy::rule(shape, p), byte(data + p), byte(program + policy::ring_index(shape, p))) {
+            return false;
+        }
+        p = policy::next(shape, p);
+    }
+    true
+}
+
+/// Whether each account is who and what the policy says. 0, or the error.
+fn check_accounts(shape: u64, n: u64, program: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n {
+        let a = acc(i);
+        if !policy::flags_ok(shape, i, a.is_signer, a.is_writable) {
+            return RingError::WrongFlags;
+        }
+        let who = policy::who(shape, i);
+        if who == policy::POOL {
+            if !cpi::is_program(a, pool_id()) {
+                return RingError::WrongPool;
+            }
+        } else if who == policy::SYSTEM {
+            if !key_eq(a.key.as_ptr(), system_id()) {
+                return RingError::WrongSystem;
+            }
+        } else if who == policy::AUTH {
+            pda::seed(0, "ring_auth".as_ptr(), 9);
+            if !pda::is(a, 1, program) {
+                return RingError::WrongRingAuth;
+            }
+        } else if who == policy::TREE {
+            if !key_eq(a.key.as_ptr(), tree_id()) {
+                return RingError::WrongTree;
+            }
+        } else if who == policy::NOT_PAYERS {
+            // The pool refuses what isn't a token account.
+            if a.data_len >= policy::token_owner_at() + 32
+                && key_eq(a as u64 + Account::SIZE + policy::token_owner_at(), acc(0).key.as_ptr()) {
+                return RingError::PaysThePayer;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Calls SPP with every account as it came and the same data, signing for
+/// `ring_auth`.
+fn forward(shape: u64, n: u64, data: u64, len: u64) -> u64 {
+    let mut pool: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        let a = acc(i);
+        let meta = METAS + 16 * i;
+        store_u64(meta, a.key.as_ptr());
+        store_u8(meta + 8, a.is_writable as u8);
+        store_u8(meta + 9, (a.is_signer || policy::who(shape, i) == policy::AUTH) as u8);
+        let info = INFOS + 56 * i;
+        let head = a as u64;
+        store_u64(info, head + 8);
+        store_u64(info + 8, head + 72);
+        store_u64(info + 16, a.data_len);
+        store_u64(info + 24, head + Account::SIZE);
+        store_u64(info + 32, head + 40);
+        store_u8(info + 48, a.is_signer as u8);
+        store_u8(info + 49, a.is_writable as u8);
+        store_u8(info + 50, a.executable as u8);
+        if policy::who(shape, i) == policy::POOL {
+            pool = i;
+        }
+        i += 1;
+    }
+    store_u64(cpi::IX, acc(pool).key.as_ptr());
+    store_u64(cpi::IX + 8, METAS);
+    store_u64(cpi::IX + 16, n);
+    store_u64(cpi::IX + 24, data);
+    store_u64(cpi::IX + 32, len);
+    store_u64(pda::SIGNERS, pda::SEEDS);
+    store_u64(pda::SIGNERS + 8, 2);
+    invoke_signed(cpi::IX, INFOS, n, pda::SIGNERS, 1)
+}
+
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if n > MAX {
+        return RingError::WrongAccounts;
+    }
+    // One walk over the accounts; a repeat points at its first appearance.
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < n {
+        let first = load_u8(at);
+        if first == 0xff {
+            store_u64(ADDRS + 8 * i, at);
+            let end = at + Account::SIZE + Account::at(at).data_len + GROWTH_ROOM;
+            at = ((end + 7) & !7) + 8;
+        } else {
+            store_u64(ADDRS + 8 * i, load_u64(ADDRS + 8 * first as u64));
+            at += 8;
+        }
+        i += 1;
+    }
+    let len = load_u64(at);
+    let data = at + 8;
+    let program = data + len;
+    if len == 0 || !policy::forwarded(byte(data)) {
+        return RingError::NotForwarded;
+    }
+    let shape = policy::shape(byte(data), len);
+    if shape == policy::REFUSED {
+        return RingError::WrongLength;
+    }
+    if n != policy::accounts(shape) {
+        return RingError::WrongAccounts;
+    }
+    if !unmarked(shape, data, len, program) {
+        return RingError::Marked;
+    }
+    let wrong = check_accounts(shape, n, program);
+    if wrong != 0 {
+        return wrong;
+    }
+    forward(shape, n, data, len)
+}

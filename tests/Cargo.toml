@@ -1,0 +1,30 @@
+[package]
+name = "rattle-ring-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+litesvm = "0.18.4"
+solana-account = "4"
+solana-address = "2"
+solana-instruction = "3"
+solana-keypair = "3"
+solana-message = "4"
+solana-signer = "3"
+solana-transaction = "4"
+base64 = "0.22"
+serde_json = "1"
+
+# Helius's own types, to check the policy's offsets against.
+spr-interface = { git = "https://github.com/helius-labs/privacy-rings", rev = "718cdda468f89066dcb30ae2fc1051f7fb584961" }
+spr-event = { git = "https://github.com/helius-labs/privacy-rings", rev = "718cdda468f89066dcb30ae2fc1051f7fb584961" }
+solana-pubkey = "4"
+
+[lib]
+name = "harness"
+path = "src/lib.rs"
+
+[lints.clippy]
+result_large_err = "allow"

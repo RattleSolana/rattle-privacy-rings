@@ -1,0 +1,9 @@
+# The proofs, the build and the VM tests: `rattle test`.
+[program]
+name = "rattle-ring"
+source = "src/lib.rt"
+# Every build must prove the contracts in src/policy.rt (needs Z3).
+warnings = "prove"
+
+[test]
+command = "cargo test --release --test policy --test layout"

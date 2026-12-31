@@ -1,0 +1,11 @@
+# What this was checked with.
+rattle 0.3.2
+z3 5.5.0
+rustc 1.98.1
+# Obligations that Z3 must prove for each project. Fewer means a proof went
+# missing.
+proofs . 126
+proofs model 56
+# The build's SHA-256, and where it runs on devnet.
+program b37d8d83b606552950b577feb3d84ba460d68be160960659111dda85fa68821b
+live xws2BnwGLjXQtPvA2Ehd31s9cdFNAJ25C2STyJf1gdF

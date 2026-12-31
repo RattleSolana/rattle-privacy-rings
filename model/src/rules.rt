@@ -1,0 +1,201 @@
+//! How our wallet decides about money, and what that guarantees.
+//!
+//! The first half has the wallet's functions, with contracts. The second half
+//! proves what follows from them, by functions that always return true:
+//!
+//! * nobody is paid twice, however orders, answers and crashes interleave;
+//! * a payment takes exactly the amount and the fee, no more;
+//! * the notes picked are the cheapest that cover a payment, and none are
+//!   missed.
+//!
+//! The wallet's Rust isn't here. We test that it decides the same. What is
+//! around these functions (loops, files, the network) isn't modelled.
+
+// ------------------------------------------------- what the wallet asks
+
+pub const IN_DOUBT: u64 = 0;
+pub const PAID: u64 = 1;
+pub const NEVER: u64 = 2;
+
+pub fn fate(paying: bool, other: bool) -> u64
+    ensures paid { result ≡ 1 ↔ paying }
+    ensures never { result ≡ 2 ↔ (other ∧ ¬paying) }
+    ensures doubt { result ≡ 0 ↔ (¬paying ∧ ¬other) }
+{
+    if paying { PAID } else if other { NEVER } else { IN_DOUBT }
+}
+
+pub fn may_start(paid: bool, in_doubt: bool, stopped: bool) -> bool
+    ensures exact { result ↔ (¬paid ∧ ¬in_doubt ∧ ¬stopped) }
+{
+    !paid && !in_doubt && !stopped
+}
+
+pub fn covers(sum: u128, out: u128) -> bool
+    ensures exact { result ↔ sum ≥ out }
+{
+    sum >= out
+}
+
+/// Aborts where the Rust would panic: for notes that don't cover `out`.
+pub fn change(sum: u128, out: u128) -> u128
+    requires covered { sum ≥ out }
+    ensures nothing_lost { result + out ≡ sum }
+{
+    sum - out
+}
+
+pub fn better(best: u128, new: u128, out: u128) -> bool
+    ensures exact { result ↔ (new ≥ out ∧ (best ≡ 0 ∨ new < best)) }
+{
+    new >= out && (best == 0 || new < best)
+}
+
+pub fn worth_combining(a: u64, b: u64, fee: u64) -> bool
+    ensures more { result → a + b > a + fee ∧ a + b > b + fee }
+    ensures pays_its_fee { result → a + b > fee }
+{
+    let larger = if a > b { a } else { b };
+    a as u128 + b as u128 > larger as u128 + fee as u128
+}
+
+// ------------------------------------------------- nobody is paid twice
+//
+// One person of one job. `times` is how often the chain has paid them,
+// `recorded` whether the wallet's book says they are paid. While `open`, the
+// book has an attempt that names them: any number of orders spending the
+// same notes. `spent` is whether the chain has one of those, and `landed`
+// whether that one pays people. The chain spends a note once (the pool's
+// rule, which is assumed), so at most one of them ever counts.
+
+/// What always holds. Its consequence is `times ≤ 1`.
+pub fn sound(times: u64, recorded: bool, open: bool, spent: bool, landed: bool) -> bool
+    ensures never_twice { result → times ≤ 1 }
+    ensures the_book_is_right { result ∧ recorded → times ≡ 1 }
+    ensures nobody_is_forgotten { result ∧ ¬open ∧ times ≡ 1 → recorded }
+{
+    times <= 1
+        && (!landed || spent)
+        && (!open || !recorded)
+        && recorded == (times == 1 && !open)
+        && (!open || (times == 1) == landed)
+}
+
+/// Proved always true: it holds when a job starts.
+pub fn it_starts_sound() -> bool
+    ensures always { result }
+{
+    sound(0, false, false, false, false)
+}
+
+/// Proved always true: opening an attempt keeps it, because `may_start` is
+/// asked first. The notes are unspent as far as the wallet knows, but
+/// another copy of the wallet may have spent them (`taken`): then no order
+/// of this attempt can ever land.
+pub fn opening_keeps_it(times: u64, recorded: bool, open: bool, spent: bool, landed: bool, stopped: bool, taken: bool) -> bool
+    ensures always { result }
+{
+    if sound(times, recorded, open, spent, landed) && may_start(recorded, open, stopped) {
+        sound(times, recorded, true, taken, false)
+    } else { true }
+}
+
+/// Proved always true: whenever the chain takes an order of the attempt,
+/// late, twice or never, it still holds. `pays`: that order pays people.
+pub fn landing_keeps_it(times: u64, recorded: bool, open: bool, spent: bool, landed: bool, pays: bool) -> bool
+    ensures always { result }
+{
+    if sound(times, recorded, open, spent, landed) && open && !spent {
+        let now = if pays { times + 1 } else { times };
+        sound(now, recorded, open, true, pays)
+    } else { true }
+}
+
+/// Proved always true: settling keeps it. The chain is asked for proof of an
+/// order that pays and of one that doesn't. It can prove only what it has
+/// (`landed`, `spent`), but may be behind and prove nothing yet (`shown`).
+pub fn settling_keeps_it(times: u64, recorded: bool, open: bool, spent: bool, landed: bool, shown: bool) -> bool
+    ensures always { result }
+{
+    if sound(times, recorded, open, spent, landed) && open {
+        let f = fate(shown && spent && landed, shown && spent && !landed);
+        if f == IN_DOUBT { sound(times, recorded, true, spent, landed) }
+        else { sound(times, f == PAID, false, spent, landed) }
+    } else { true }
+}
+
+/// Proved always true: once an attempt is settled its notes are spent, so an
+/// old order that turns up later can't land.
+pub fn settled_means_spent(times: u64, recorded: bool, open: bool, spent: bool, landed: bool, shown: bool) -> bool
+    ensures always { result }
+{
+    if sound(times, recorded, open, spent, landed) && open {
+        fate(shown && spent && landed, shown && spent && !landed) == IN_DOUBT || spent
+    } else { true }
+}
+
+// ------------------------------------------- no money appears or vanishes
+
+/// Proved always true: after paying `amount` and `fee` from notes worth
+/// `sum`, among money worth `rest` besides, the wallet has exactly that much
+/// less, and the three add up.
+pub fn a_payment_costs_what_it_says(sum: u64, more: u64, rest: u64, amount: u64, fee: u64) -> bool
+    ensures always { result }
+{
+    let notes = sum as u128 + more as u128;
+    let out = amount as u128 + fee as u128;
+    if covers(notes, out) {
+        let before = notes + rest as u128;
+        let after = change(notes, out) + rest as u128;
+        before == after + amount as u128 + fee as u128
+    } else { true }
+}
+
+/// Proved always true: combining costs the fee and nothing else, and leaves
+/// a larger note than any there was, so it always comes nearer to paying.
+pub fn combining_gets_nearer(a: u64, b: u64, fee: u64) -> bool
+    ensures always { result }
+{
+    let both = a as u128 + b as u128;
+    if worth_combining(a, b, fee) {
+        let one = change(both, fee as u128);
+        one > a as u128 && one > b as u128 && one + fee as u128 == both
+    } else { true }
+}
+
+// ----------------------------------------------------- the notes picked
+
+/// Whether `best` is right about one candidate `x`: if x covers the payment,
+/// best does too and is no larger.
+fn right_about(best: u128, x: u128, out: u128) -> bool
+    ensures exact { result ↔ (x ≥ out → best ≥ out ∧ best ≤ x) }
+{
+    x < out || (best >= out && best <= x)
+}
+
+/// Proved always true: going through candidates and keeping the better one
+/// ends with the least that covers. If `best` was right about any candidate
+/// `x` so far, then after looking at `new` it is right about both.
+pub fn keeping_the_better_finds_the_least(best: u128, new: u128, x: u128, out: u128) -> bool
+    ensures always { result }
+{
+    let valid = out > 0 && (best == 0 || best >= out);
+    if valid && right_about(best, x, out) {
+        let now = if better(best, new, out) { new } else { best };
+        right_about(now, x, out) && right_about(now, new, out) && (now == 0 || now >= out)
+    } else { true }
+}
+
+/// Proved always true: the search over pairs of sorted notes misses none. If
+/// low + high covers, no other partner for `high` makes a smaller pair that
+/// covers; if it doesn't, no smaller partner for `low` does. (`other` lies
+/// between the two.)
+pub fn no_pair_is_missed(low: u64, high: u64, other: u64, out: u128) -> bool
+    ensures always { result }
+{
+    if low <= other && other <= high {
+        let pair = low as u128 + high as u128;
+        if covers(pair, out) { other as u128 + high as u128 >= pair }
+        else { !covers(low as u128 + other as u128, out) }
+    } else { true }
+}

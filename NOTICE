@@ -1,0 +1,12 @@
+Rattle Ring
+Copyright 2026 Rattle Solana
+
+Licensed under the Apache License, Version 2.0: see LICENSE.
+
+Not ours:
+
+* tests/fixtures/spp_devnet.so is the program of Helius's Privacy Rings, and
+  the .json files beside it are two of its accounts, all as they were on
+  Solana's devnet on 2026-12-25. Its source is
+  https://github.com/helius-labs/privacy-rings, under the Apache License,
+  Version 2.0. The tests also use types from there, which Cargo downloads.

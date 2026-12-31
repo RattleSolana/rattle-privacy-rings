@@ -1,0 +1,6 @@
+# The wallet's decisions about money, proved. Never deployed: compiled only so
+# that our wallet's Rust can be compared with it.
+[program]
+name = "ring-model"
+source = "src/lib.rt"
+warnings = "prove"

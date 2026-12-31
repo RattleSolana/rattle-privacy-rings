@@ -1,0 +1,35 @@
+# Changes that make no difference to what the code does.
+# file ;; the line of code ;; the change ;; why
+policy.rt ;; else if p >= w && p - w >= T_OUTPUT { p - (p - w - T_OUTPUT) % OUTPUT_SIZE + O_TAG } ;; >= -> > ;; p = w and p - w = T_OUTPUT aren't bytes of a tag, the only ones this is asked about
+policy.rt ;; else { 0 }; ;; 0 -> 1 ;; not a byte of a tag
+policy.rt ;; if p >= start && p - start < 32 { p - start } else { 0 } ;; >= -> > ;; at p = start both arms give 0
+policy.rt ;; if p >= start && p - start < 32 { p - start } else { 0 } ;; 0 -> 1 ;; not a byte of a tag
+policy.rt ;; else if d < D_SALT { key_rule(d - D_KEY) } ;; < -> <= ;; the salt's first byte is free under either rule
+policy.rt ;; else if p < T_SALT { key_rule(p - T_KEY) } ;; < -> <= ;; the salt's first byte is free under either rule
+policy.rt ;; else if o == O_DATA + 2 { 0 } ;; + -> - ;; the next line but two gives the same 0
+policy.rt ;; else if o == O_DATA + 2 { 0 } ;; 2 -> 1 ;; the same
+policy.rt ;; if p >= 1000 { p } else { ;; >= -> > ;; no instruction is that long
+policy.rt ;; if p >= 1000 { p } else { ;; 1000 -> 1001 ;; no instruction is that long
+policy.rt ;; if shape < TRANSFER || shape > WITHDRAW_TOKEN { q } ;; < -> <= ;; checks more bytes than it must, and skips none it mustn't
+policy.rt ;; if shape < TRANSFER || shape > WITHDRAW_TOKEN { q } ;; > -> >= ;; the same
+policy.rt ;; else if q == T_KEY + 1 { q + 31 } ;; 31 -> 30 ;; the same
+policy.rt ;; else if q < T_OUTPUT + w { q } ;; < -> <= ;; the same
+policy.rt ;; if o == 0 { q + 32 } else if o == O_CIPHER { q + 48 } else { q } ;; 32 -> 31 ;; the same
+policy.rt ;; if o == 0 { q + 32 } else if o == O_CIPHER { q + 48 } else { q } ;; 48 -> 47 ;; the same
+policy.rt ;; else if d == T_HASH { q + 32 } ;; 32 -> 31 ;; the same
+policy.rt ;; else if d == T_COMMITMENT { q + 64 } ;; 64 -> 63 ;; the same
+policy.rt ;; else if d == T_PROOF { q + 192 } ;; 192 -> 191 ;; the same
+policy.rt ;; else if d == T_INPUT || d == T_INPUT + INPUT_SIZE { q + 32 } ;; || -> && ;; the same
+policy.rt ;; else if d == T_INPUT || d == T_INPUT + INPUT_SIZE { q + 32 } ;; + -> - ;; the same
+policy.rt ;; else if d == T_INPUT || d == T_INPUT + INPUT_SIZE { q + 32 } ;; 32 -> 31 ;; the same
+model/rules.rt ;; let larger = if a > b { a } else { b }; ;; > -> >= ;; equal notes are equally large
+lib.rt ;; const MAX: u64 = 13; ;; 13 -> 14 ;; the exact number of accounts is checked next, by the policy
+lib.rt ;; const ADDRS: u64 = 0x3_0000_0800; // MAX * 8 ;; any ;; a table one byte along in empty memory works as well
+lib.rt ;; let mut p: u64 = 0; ;; 0 -> 1 ;; the first byte, the tag, was checked to get the shape
+lib.rt ;; let mut pool: u64 = 0; ;; 0 -> 1 ;; always set in the loop: every shape has the pool
+lib.rt ;; store_u8(info + 48, a.is_signer as u8); ;; any ;; Solana takes the flags from the call's own list, not from here
+lib.rt ;; store_u8(info + 49, a.is_writable as u8); ;; any ;; the same
+lib.rt ;; store_u8(info + 50, a.executable as u8); ;; any ;; the same
+lib.rt ;; store_u64(pda::SIGNERS + 8, 2); ;; 2 -> 3 ;; an empty third seed gives the same address
+lib.rt ;; while i < n { ;; < -> <= ;; looks at one slot past the last account: empty memory, for which the policy has no rule, and which the call doesn't pass on
+lib.rt ;; if a.data_len >= policy::token_owner_at() + 32 ;; 32 -> 31 ;; differs only for an account of exactly 63 bytes, which the pool refuses as it isn't a token account

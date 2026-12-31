@@ -1,0 +1,453 @@
+//! What the ring lets through, as pure functions the build proves with Z3.
+//!
+//! An instruction's tag and length give its shape. After that two tables
+//! decide everything: `rule` says what each byte may be, and `who`, `writes`
+//! and `signs` what each account must be. lib.rt only walks over the bytes
+//! and accounts and asks. It holds no offset of its own, so a wrong offset
+//! can only be here, where every contract is proved for every input.
+//!
+//! Offsets are written twice: once as a sum of the sizes of the fields before
+//! them, in the constants, and once as a plain number, in the contracts. A
+//! mistake in either fails the build. That both agree with Helius's own
+//! format is tested, not proved (tests/tests/layout.rs).
+//!
+//! The proofs are about this source. They don't cover lib.rt's loops, the
+//! compiled bytecode, Helius's pool program or its cryptography.
+
+// ----------------------------------------------------------------- shapes
+
+/// Everything the ring signs for. No other instruction has a shape.
+pub const REFUSED: u64 = 0;
+pub const CREATE: u64 = 1;
+pub const DEPOSIT_SOL: u64 = 2;
+pub const DEPOSIT_TOKEN: u64 = 3;
+pub const TRANSFER: u64 = 4;
+pub const WITHDRAW_SOL: u64 = 5;
+pub const WITHDRAW_TOKEN: u64 = 6;
+
+/// The only instructions the ring ever signs. In particular never 21, the
+/// authority rail, which could move notes without their owner's proof, and
+/// never 9 or 10, which could pause the ring or hand it to someone.
+pub fn forwarded(tag: u64) -> bool
+    ensures only_three { result ↔ (tag ≡ 8 ∨ tag ≡ 18 ∨ tag ≡ 19) }
+{
+    tag == 8 || tag == 18 || tag == 19
+}
+
+/// The shape of an instruction with this first byte and length.
+pub fn shape(tag: u64, len: u64) -> u64
+    ensures create { result ≡ 1 ↔ (tag ≡ 8 ∧ len ≡ 65) }
+    ensures deposits { (result ≡ 2 ↔ (tag ≡ 18 ∧ len ≡ 192)) ∧ (result ≡ 3 ↔ (tag ≡ 18 ∧ len ≡ 193)) }
+    ensures transfer { result ≡ 4 ↔ (tag ≡ 19 ∧ len ≡ 949) }
+    ensures withdrawals { (result ≡ 5 ↔ (tag ≡ 19 ∧ len ≡ 958)) ∧ (result ≡ 6 ↔ (tag ≡ 19 ∧ len ≡ 959)) }
+    ensures known { result ≤ 6 }
+    ensures no_authority_rail { tag ≡ 21 → result ≡ 0 }
+    ensures no_admin { tag ≡ 9 ∨ tag ≡ 10 → result ≡ 0 }
+{
+    if tag == 8 {
+        if len == CREATE_END { CREATE } else { REFUSED }
+    } else if tag == 18 {
+        if len == D_END { DEPOSIT_SOL } else if len == D_END + 1 { DEPOSIT_TOKEN } else { REFUSED }
+    } else if tag == 19 {
+        if len == T_END { TRANSFER } else if len == T_END + SETTLE_SOL { WITHDRAW_SOL } else if len == T_END + SETTLE_TOKEN { WITHDRAW_TOKEN } else { REFUSED }
+    } else {
+        REFUSED
+    }
+}
+
+// --------------------------------------------------- what a byte may be
+
+/// A rule below 256 is the only value the byte may have. The others:
+pub const ANY: u64 = 256;
+/// The byte of the ring's own address at `ring_index`.
+pub const RING: u64 = 257;
+/// Below 128: the top of an X25519 key, whose highest bit is never set.
+pub const BELOW_128: u64 = 258;
+/// 0 or 1: the high byte of an index into the pool's 500 latest roots.
+pub const BELOW_2: u64 = 259;
+pub const NEVER: u64 = 260;
+
+pub fn byte_ok(rule: u64, value: u64, ring: u64) -> bool
+    ensures fixed { rule < 256 → (result ↔ value ≡ rule) }
+    ensures any { rule ≡ 256 → result }
+    ensures ring { rule ≡ 257 → (result ↔ value ≡ ring) }
+    ensures low { (rule ≡ 258 → (result ↔ value < 128)) ∧ (rule ≡ 259 → (result ↔ value < 2)) }
+    ensures never { rule > 259 → ¬result }
+{
+    if rule < ANY { value == rule } else if rule == ANY { true } else if rule == RING { value == ring }
+    else if rule == BELOW_128 { value < 128 } else if rule == BELOW_2 { value < 2 } else { false }
+}
+
+/// The one rule for the byte at `p` of an instruction of this shape.
+pub fn rule(shape: u64, p: u64) -> u64
+    ensures known { result ≤ 260 }
+    ensures refused { shape ≡ 0 ∨ shape > 6 → result ≡ 260 }
+    ensures create { shape ≡ 1 → ((p ≡ 0 → result ≡ 8) ∧ (1 ≤ p ∧ p < 33 → result ≡ 257) ∧ (33 ≤ p ∧ p < 65 → result ≡ 0)) }
+    ensures deposit { (shape ≡ 2 → ((p ≡ 0 → result ≡ 18) ∧ (p ≡ 2 → result ≡ 0) ∧ (result ≡ 256 → 37 ≤ p))) }
+    ensures token_deposit { (shape ≡ 3 → ((p ≡ 0 → result ≡ 18) ∧ (p ≡ 2 → result ≡ 1) ∧ (result ≡ 256 → p ≡ 3 ∨ 38 ≤ p))) }
+    ensures transact { shape ≥ 4 ∧ shape ≤ 6 → ((p ≡ 0 → result ≡ 19) ∧ (1 ≤ p ∧ p < 9 → result ≡ 255) ∧ (p ≡ 9 → result ≡ 4)) }
+{
+    if shape == CREATE { create_rule(p) }
+    else if shape == DEPOSIT_SOL { deposit_rule(0, p) }
+    else if shape == DEPOSIT_TOKEN { deposit_rule(1, p) }
+    else if shape == TRANSFER { transact_rule(0, p) }
+    else if shape == WITHDRAW_SOL { transact_rule(SETTLE_SOL, p) }
+    else if shape == WITHDRAW_TOKEN { transact_rule(SETTLE_TOKEN, p) }
+    else { NEVER }
+}
+
+/// Which byte of the ring's address belongs at `p`, where the rule is RING.
+pub fn ring_index(shape: u64, p: u64) -> u64
+    ensures inside { result < 32 }
+    ensures create { shape ≡ 1 ∧ 1 ≤ p ∧ p < 33 → result ≡ p - 1 }
+    ensures deposits { (shape ≡ 2 ∧ 5 ≤ p ∧ p < 37 → result ≡ p - 5) ∧ (shape ≡ 3 ∧ 6 ≤ p ∧ p < 38 → result ≡ p - 6) }
+{
+    let w = settlement(shape);
+    let start = if shape == CREATE { 1 }
+        else if shape == DEPOSIT_SOL { D_TAG }
+        else if shape == DEPOSIT_TOKEN { D_TAG + 1 }
+        else if p >= w && p - w >= T_OUTPUT { p - (p - w - T_OUTPUT) % OUTPUT_SIZE + O_TAG }
+        else { 0 };
+    if p >= start && p - start < 32 { p - start } else { 0 }
+}
+
+/// Proved always true: in a transfer, byte `b` of an output's tag must be
+/// byte `b` of the ring's address, for each of the four outputs.
+pub fn output_tags_spell_the_ring(shape: u64, i: u64, b: u64) -> bool
+    ensures always { result }
+{
+    if shape >= TRANSFER && shape <= WITHDRAW_TOKEN && i < 4 && b < 32 {
+        let p = settlement(shape) + 62 + 122 * i + 33 + b;
+        rule(shape, p) == RING && ring_index(shape, p) == b
+    } else { true }
+}
+
+/// Bytes a withdrawal adds to a transfer.
+pub fn settlement(shape: u64) -> u64
+    ensures sizes { (shape ≡ 5 → result ≡ 9) ∧ (shape ≡ 6 → result ≡ 10) ∧ (shape ≠ 5 ∧ shape ≠ 6 → result ≡ 0) }
+{
+    if shape == WITHDRAW_SOL { SETTLE_SOL } else if shape == WITHDRAW_TOKEN { SETTLE_TOKEN } else { 0 }
+}
+
+// ------------------------------------------------------------- the config
+
+pub const CREATE_END: u64 = 1 + 32 + 32;
+
+/// For this program, and with no authority: nobody can pause the ring.
+fn create_rule(p: u64) -> u64
+    ensures exact { (p ≡ 0 → result ≡ 8) ∧ (1 ≤ p ∧ p < 33 → result ≡ 257) ∧ (33 ≤ p ∧ p < 65 → result ≡ 0) ∧ (p ≥ 65 → result ≡ 260) }
+{
+    if p == 0 { 8 } else if p < 33 { RING } else if p < CREATE_END { 0 } else { NEVER }
+}
+
+// ---------------------------------------------------------------- deposits
+//
+// Offsets are for SOL. A token has one more byte, its vault's bump, at 3.
+
+const D_COUNT: u64 = 3;
+const D_ASSET: u64 = D_COUNT + 1;
+pub const D_TAG: u64 = D_ASSET + 1;
+const D_HASH: u64 = D_TAG + 32;
+const D_AMOUNT: u64 = D_HASH + 32;
+const D_DATA: u64 = D_AMOUNT + 8;
+const D_KEY: u64 = D_DATA + 32;
+const D_SALT: u64 = D_KEY + 33;
+const D_CIPHER_LEN: u64 = D_SALT + 16;
+const D_CIPHER: u64 = D_CIPHER_LEN + 2;
+pub const D_END: u64 = D_CIPHER + 32;
+
+/// One deposit of one asset, with the same constant tag as every output, no
+/// ring data, and one length of ciphertext. Free are the note's commitment,
+/// the amount, the one-time key, the salt and the ciphertext.
+pub fn deposit_rule(token: u64, p: u64) -> u64
+    ensures head { token ≤ 1 → ((p ≡ 0 → result ≡ 18) ∧ (p ≡ 1 → result ≡ 1) ∧ (p ≡ 2 → result ≡ token)) }
+    ensures bump { token ≡ 1 ∧ p ≡ 3 → result ≡ 256 }
+    ensures counts { token ≤ 1 → ((p ≡ 3 + token ∧ p ≠ 2 → result ≡ 1) ∧ (p ≡ 4 + token → result ≡ 0)) }
+    ensures tag { token ≤ 1 ∧ 5 + token ≤ p ∧ p < 37 + token → result ≡ 257 }
+    ensures note { token ≤ 1 ∧ 37 + token ≤ p ∧ p < 77 + token → result ≡ 256 }
+    ensures no_data { token ≤ 1 ∧ 77 + token ≤ p ∧ p < 109 + token → result ≡ 0 }
+    ensures key { token ≤ 1 → ((p ≡ 109 + token → result ≡ 4) ∧ (110 + token ≤ p ∧ p < 141 + token → result ≡ 256) ∧ (p ≡ 141 + token → result ≡ 258)) }
+    ensures salt { token ≤ 1 ∧ 142 + token ≤ p ∧ p < 158 + token → result ≡ 256 }
+    ensures cipher { token ≤ 1 → ((p ≡ 158 + token → result ≡ 32) ∧ (p ≡ 159 + token → result ≡ 0) ∧ (160 + token ≤ p ∧ p < 192 + token → result ≡ 256)) }
+    ensures end { token ≤ 1 ∧ p ≥ 192 + token → result ≡ 260 }
+    ensures unknown { token > 1 → result ≡ 260 }
+{
+    if token > 1 { NEVER }
+    else if p == 0 { 18 }
+    else if p == 1 { 1 }
+    else if p == 2 { token }
+    else if p < D_COUNT + token { ANY }
+    else {
+        let d = p - token;
+        if d == D_COUNT { 1 }
+        else if d == D_ASSET { 0 }
+        else if d < D_HASH { RING }
+        else if d < D_DATA { ANY }
+        else if d < D_KEY { 0 }
+        else if d < D_SALT { key_rule(d - D_KEY) }
+        else if d < D_CIPHER_LEN { ANY }
+        else if d == D_CIPHER_LEN { 32 }
+        else if d < D_CIPHER { 0 }
+        else if d < D_END { ANY }
+        else { NEVER }
+    }
+}
+
+/// An X25519 key: a constant tag, then 32 bytes that look random.
+fn key_rule(i: u64) -> u64
+    ensures exact { (i ≡ 0 → result ≡ 4) ∧ (i ≡ 32 → result ≡ 258) ∧ (i ≠ 0 ∧ i ≠ 32 → result ≡ 256) }
+{
+    if i == 0 { 4 } else if i == 32 { BELOW_128 } else { ANY }
+}
+
+// ----------------------------------------------- transfers and withdrawals
+//
+// Offsets after the settlement are for a transfer. A withdrawal's kind,
+// amount and, for a token, its vault's bump come before them.
+
+const T_KEY: u64 = 1 + 8;
+const T_SALT: u64 = T_KEY + 33;
+const T_SETTLE: u64 = T_SALT + 16;
+pub const SETTLE_SOL: u64 = 1 + 8;
+pub const SETTLE_TOKEN: u64 = 1 + 8 + 1;
+const T_DATA_HASH: u64 = T_SETTLE + 1;
+const T_OUTPUTS: u64 = T_DATA_HASH + 1 + 1;
+pub const T_OUTPUT: u64 = T_OUTPUTS + 1;
+const T_MESSAGES: u64 = T_OUTPUT + 4 * OUTPUT_SIZE;
+const T_HASH: u64 = T_MESSAGES + 1;
+const T_CIRCUIT: u64 = T_HASH + 32;
+const T_COMMITMENT: u64 = T_CIRCUIT + 2 + 1 + 1 + 1;
+const T_OWNER: u64 = T_COMMITMENT + 64;
+const T_PROOF: u64 = T_OWNER + 1 + 32;
+const T_INPUTS: u64 = T_PROOF + 32 + 128 + 32;
+const T_INPUT: u64 = T_INPUTS + 1;
+const INPUT_SIZE: u64 = 32 + 1;
+const T_TREES: u64 = T_INPUT + 2 * INPUT_SIZE;
+const T_ROOTS: u64 = T_TREES + 1;
+pub const T_END: u64 = T_ROOTS + 2 + 2;
+
+/// One output: commitment, tag, then a byte string with one scheme and
+/// length, so that a payment, change and padding all match.
+pub const O_TAG: u64 = 32 + 1;
+const O_DATA: u64 = O_TAG + 32;
+const O_CIPHER: u64 = O_DATA + 1 + 2 + 1 + 4 + 1;
+pub const OUTPUT_SIZE: u64 = O_CIPHER + 48;
+
+fn output_rule(o: u64) -> u64
+    ensures commitment { o < 32 → result ≡ 256 }
+    ensures tag { (o ≡ 32 → result ≡ 0) ∧ (33 ≤ o ∧ o < 65 → result ≡ 257) }
+    ensures length { (o ≡ 65 → result ≡ 1) ∧ (o ≡ 66 → result ≡ 54) ∧ (o ≡ 67 → result ≡ 0) }
+    ensures frame { (o ≡ 68 → result ≡ 1) ∧ (o ≡ 69 → result ≡ 49) ∧ (70 ≤ o ∧ o < 73 → result ≡ 0) ∧ (o ≡ 73 → result ≡ 1) }
+    ensures cipher { (74 ≤ o ∧ o < 122 → result ≡ 256) ∧ (o ≥ 122 → result ≡ 260) }
+{
+    if o < 32 { ANY }
+    else if o < O_TAG { 0 }
+    else if o < O_DATA { RING }
+    else if o == O_DATA { 1 }
+    else if o == O_DATA + 1 { 54 }
+    else if o == O_DATA + 2 { 0 }
+    else if o == O_DATA + 3 { 1 }
+    else if o == O_DATA + 4 { 49 }
+    else if o < O_CIPHER - 1 { 0 }
+    else if o < O_CIPHER { 1 }
+    else if o < OUTPUT_SIZE { ANY }
+    else { NEVER }
+}
+
+/// What follows the settlement: no extra hashes or messages, the one circuit
+/// (3, the anonymous rail) with 2 notes in and 4 out, no published owner, and
+/// both notes from the one tree.
+fn tail_rule(d: u64) -> u64
+    ensures head { (59 ≤ d ∧ d < 61 → result ≡ 0) ∧ (d ≡ 61 → result ≡ 4) }
+    ensures messages { (d ≡ 550 → result ≡ 0) ∧ (551 ≤ d ∧ d < 583 → result ≡ 256) }
+    ensures circuit { (d ≡ 583 → result ≡ 3) ∧ (d ≡ 584 → result ≡ 0) ∧ (d ≡ 585 → result ≡ 2) ∧ (d ≡ 586 → result ≡ 4) ∧ (d ≡ 587 → result ≡ 3) }
+    ensures owner { (588 ≤ d ∧ d < 652 → result ≡ 256) ∧ (652 ≤ d ∧ d < 685 → result ≡ 0) }
+    ensures proof { (685 ≤ d ∧ d < 877 → result ≡ 256) ∧ (d ≡ 877 → result ≡ 2) }
+    ensures inputs { (878 ≤ d ∧ d < 944 → (d ≡ 910 ∨ d ≡ 943 → result ≡ 0) ∧ (d ≠ 910 ∧ d ≠ 943 → result ≡ 256)) ∧ (d ≡ 944 → result ≡ 1) }
+    ensures roots { (d ≡ 945 ∨ d ≡ 947 → result ≡ 256) ∧ (d ≡ 946 → result ≡ 259) ∧ (d ≡ 948 → result ≡ 0) ∧ (d ≥ 949 → result ≡ 260) }
+    ensures known { result ≤ 260 }
+{
+    if d < T_OUTPUTS { 0 }
+    else if d == T_OUTPUTS { 4 }
+    else if d < T_MESSAGES { output_rule((d - T_OUTPUT) % OUTPUT_SIZE) }
+    else if d == T_MESSAGES { 0 }
+    else if d < T_CIRCUIT { ANY }
+    else if d < T_COMMITMENT { circuit_rule(d - T_CIRCUIT) }
+    else if d < T_OWNER { ANY }
+    else if d < T_PROOF { 0 }
+    else if d < T_INPUTS { ANY }
+    else if d == T_INPUTS { 2 }
+    else if d < T_TREES { if (d - T_INPUT) % INPUT_SIZE == INPUT_SIZE - 1 { 0 } else { ANY } }
+    else if d == T_TREES { 1 }
+    else if d == T_ROOTS + 1 { BELOW_2 }
+    else if d == T_ROOTS + 3 { 0 }
+    else if d < T_END { ANY }
+    else { NEVER }
+}
+
+fn circuit_rule(i: u64) -> u64
+    ensures exact { (i ≡ 0 → result ≡ 3) ∧ (i ≡ 1 → result ≡ 0) ∧ (i ≡ 2 → result ≡ 2) ∧ (i ≡ 3 → result ≡ 4) ∧ (i ≥ 4 → result ≡ 3) }
+{
+    if i == 0 { 3 } else if i == 1 { 0 } else if i == 2 { 2 } else if i == 3 { 4 } else { 3 }
+}
+
+/// `w` is what the settlement adds: 0, or a withdrawal's 9 or 10. A deposit
+/// inside a transfer, which would have another kind, has no rule that fits.
+pub fn transact_rule(w: u64, p: u64) -> u64
+    ensures head { (p ≡ 0 → result ≡ 19) ∧ (1 ≤ p ∧ p < 9 → result ≡ 255) }
+    ensures key { (p ≡ 9 → result ≡ 4) ∧ (p ≡ 41 → result ≡ 258) ∧ (10 ≤ p ∧ p < 58 ∧ p ≠ 41 → result ≡ 256) }
+    ensures transfer { w ≡ 0 ∧ p ≡ 58 → result ≡ 0 }
+    ensures sol { w ≡ 9 → ((p ≡ 58 ∨ p ≡ 59 → result ≡ 1) ∧ (60 ≤ p ∧ p < 68 → result ≡ 256)) }
+    ensures token { w ≡ 10 → ((p ≡ 58 → result ≡ 1) ∧ (p ≡ 59 → result ≡ 3) ∧ (60 ≤ p ∧ p < 69 → result ≡ 256)) }
+    ensures end { p ≥ 959 ∧ w ≤ 10 → result ≡ 260 }
+{
+    if p == 0 { 19 }
+    else if p < T_KEY { 255 }
+    else if p < T_SALT { key_rule(p - T_KEY) }
+    else if p < T_SETTLE { ANY }
+    else if p == T_SETTLE { if w == 0 { 0 } else { 1 } }
+    else if p - T_SETTLE <= w {
+        if p == T_SETTLE + 1 { if w == SETTLE_SOL { 1 } else { 3 } } else { ANY }
+    }
+    else { tail_rule(p - w) }
+}
+
+// ------------------------------------------------------ skipping free bytes
+
+/// The next byte with a rule to check after `p`. Most of an instruction is
+/// proof and ciphertext, which may be anything.
+pub fn next(shape: u64, p: u64) -> u64
+    ensures forward { p < 1000 → result > p }
+    ensures bounded { p < 1000 → result ≤ p + 193 }
+{
+    if p >= 1000 { p } else {
+        let q = p + 1;
+        let w = settlement(shape);
+        if shape < TRANSFER || shape > WITHDRAW_TOKEN { q }
+        else if q == T_KEY + 1 { q + 31 }
+        else if q < T_OUTPUT + w { q }
+        else {
+            let d = q - w;
+            if d < T_MESSAGES {
+                let o = (d - T_OUTPUT) % OUTPUT_SIZE;
+                if o == 0 { q + 32 } else if o == O_CIPHER { q + 48 } else { q }
+            }
+            else if d == T_HASH { q + 32 }
+            else if d == T_COMMITMENT { q + 64 }
+            else if d == T_PROOF { q + 192 }
+            else if d == T_INPUT || d == T_INPUT + INPUT_SIZE { q + 32 }
+            else { q }
+        }
+    }
+}
+
+/// Proved always true: every byte that `next` passes over is free.
+pub fn skips_only_free_bytes(shape: u64, p: u64, q: u64) -> bool
+    ensures always { result }
+{
+    if p < 1000 && p < q && q < next(shape, p) { rule(shape, q) == ANY } else { true }
+}
+
+/// Proved always true: where two accepted instructions of one shape may
+/// differ at all, the rule says so. Everywhere else they are the same.
+pub fn bytes_look_alike(shape: u64, p: u64, ring: u64, a: u64, b: u64) -> bool
+    ensures always { result }
+{
+    let r = rule(shape, p);
+    if byte_ok(r, a, ring) && byte_ok(r, b, ring) { a == b || r == ANY || (r == BELOW_128 && a < 128 && b < 128) || (r == BELOW_2 && a < 2 && b < 2) } else { true }
+}
+
+// ---------------------------------------------------------------- accounts
+
+/// Who an account must be.
+pub const ANYONE: u64 = 0;
+pub const POOL: u64 = 1;
+pub const SYSTEM: u64 = 2;
+/// This program's `ring_auth`, which the ring signs for.
+pub const AUTH: u64 = 3;
+/// The pool's one tree. With two, a sender could mark someone's money by
+/// putting it in the one that nobody else uses.
+pub const TREE: u64 = 4;
+/// A token account of anyone but the fee payer, who would be linked to it.
+pub const NOT_PAYERS: u64 = 5;
+
+pub fn accounts(shape: u64) -> u64
+    ensures exact {
+        (shape ≡ 1 → result ≡ 5) ∧ (shape ≡ 2 → result ≡ 6) ∧ (shape ≡ 3 → result ≡ 8)
+            ∧ (shape ≡ 4 → result ≡ 8) ∧ (shape ≡ 5 → result ≡ 10) ∧ (shape ≡ 6 → result ≡ 13)
+            ∧ (shape ≡ 0 ∨ shape > 6 → result ≡ 0)
+    }
+    ensures room { result ≤ 13 }
+{
+    if shape == CREATE { 5 } else if shape == DEPOSIT_SOL { 6 } else if shape == DEPOSIT_TOKEN { 8 }
+    else if shape == TRANSFER { 8 } else if shape == WITHDRAW_SOL { 10 } else if shape == WITHDRAW_TOKEN { 13 }
+    else { 0 }
+}
+
+pub fn who(shape: u64, i: u64) -> u64
+    ensures create { shape ≡ 1 → ((i ≡ 2 ↔ result ≡ 3) ∧ (i ≡ 3 ↔ result ≡ 2) ∧ (i ≡ 4 ↔ result ≡ 1)) }
+    ensures deposit { shape ≡ 2 ∨ shape ≡ 3 → ((i ≡ 0 ↔ result ≡ 4) ∧ (i ≡ 2 ↔ result ≡ 3) ∧ (i ≡ 3 ↔ result ≡ 1) ∧ (shape ≡ 2 ∧ i ≡ 4 ↔ result ≡ 2)) }
+    ensures transact { shape ≥ 4 ∧ shape ≤ 6 → ((i ≡ 1 ∨ i ≡ 5 ↔ result ≡ 4) ∧ (i ≡ 2 ↔ result ≡ 1) ∧ (i ≡ 3 ↔ result ≡ 2) ∧ (i ≡ 4 ↔ result ≡ 3)) }
+    ensures recipient { result ≡ 5 ↔ (shape ≡ 6 ∧ i ≡ 11) }
+    ensures unknown { shape ≡ 0 ∨ shape > 6 → result ≡ 0 }
+{
+    if shape == CREATE { if i == 2 { AUTH } else if i == 3 { SYSTEM } else if i == 4 { POOL } else { ANYONE } }
+    else if shape == DEPOSIT_SOL || shape == DEPOSIT_TOKEN {
+        if i == 0 { TREE } else if i == 2 { AUTH } else if i == 3 { POOL } else if i == 4 && shape == DEPOSIT_SOL { SYSTEM } else { ANYONE }
+    }
+    else if shape >= TRANSFER && shape <= WITHDRAW_TOKEN {
+        if i == 1 || i == 5 { TREE } else if i == 2 { POOL } else if i == 3 { SYSTEM } else if i == 4 { AUTH }
+        else if i == 11 && shape == WITHDRAW_TOKEN { NOT_PAYERS } else { ANYONE }
+    }
+    else { ANYONE }
+}
+
+/// The one account that signs: whoever pays. The pool takes any other signer
+/// as the public owner of a note. This also refuses a withdrawal of SOL to
+/// the fee payer, who would be linking the two.
+pub fn signs(shape: u64, i: u64) -> bool
+    ensures payer { result ↔ (i ≡ 0 ∧ shape ≠ 2 ∧ shape ≠ 3) ∨ (i ≡ 1 ∧ (shape ≡ 2 ∨ shape ≡ 3)) }
+{
+    if shape == DEPOSIT_SOL || shape == DEPOSIT_TOKEN { i == 1 } else { i == 0 }
+}
+
+/// Whether the account is written. The flag is public, so there is one right
+/// value for each.
+pub fn writes(shape: u64, i: u64) -> bool
+    ensures create { shape ≡ 1 → (result ↔ i ≡ 0 ∨ i ≡ 2) }
+    ensures deposits { (shape ≡ 2 → (result ↔ i ≤ 1 ∨ i ≡ 5)) ∧ (shape ≡ 3 → (result ↔ i ≤ 1 ∨ i ≡ 6 ∨ i ≡ 7)) }
+    ensures transfer { shape ≡ 4 → (result ↔ i ≤ 1 ∨ (5 ≤ i ∧ i ≤ 7)) }
+    ensures sol { shape ≡ 5 → (result ↔ i ≤ 1 ∨ (5 ≤ i ∧ i ≤ 9)) }
+    ensures token { shape ≡ 6 → (result ↔ i ≤ 1 ∨ (5 ≤ i ∧ i ≤ 7) ∨ i ≡ 10 ∨ i ≡ 11) }
+{
+    if shape == CREATE { i == 0 || i == 2 }
+    else if shape == DEPOSIT_SOL { i <= 1 || i == 5 }
+    else if shape == DEPOSIT_TOKEN { i <= 1 || i == 6 || i == 7 }
+    else if shape == TRANSFER { i <= 1 || (i >= 5 && i <= 7) }
+    else if shape == WITHDRAW_SOL { i <= 1 || (i >= 5 && i <= 9) }
+    else if shape == WITHDRAW_TOKEN { i <= 1 || (i >= 5 && i <= 7) || i == 10 || i == 11 }
+    else { false }
+}
+
+/// Whether an account's public flags are the ones above.
+pub fn flags_ok(shape: u64, i: u64, signer: bool, writable: bool) -> bool
+    ensures nobody_else_signs { shape ≥ 4 ∧ i ≥ 1 ∧ signer → ¬result }
+    ensures payer { shape ≥ 4 ∧ i ≡ 0 → (result ↔ signer ∧ (writable ∨ shape > 6) ∧ (¬writable ∨ shape ≤ 6)) }
+{
+    signer == signs(shape, i) && writable == writes(shape, i)
+}
+
+/// Proved always true: an account's flags are the same in any two accepted
+/// instructions of one shape.
+pub fn flags_look_alike(shape: u64, i: u64, signer_a: bool, writable_a: bool, signer_b: bool, writable_b: bool) -> bool
+    ensures always { result }
+{
+    !(flags_ok(shape, i, signer_a, writable_a) && flags_ok(shape, i, signer_b, writable_b)) || (signer_a == signer_b && writable_a == writable_b)
+}
+
+/// Where a token account keeps its owner's address, after its mint's.
+pub fn token_owner_at() -> u64
+    ensures after_the_mint { result ≡ 32 }
+{
+    32
+}
