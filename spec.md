@@ -45,13 +45,13 @@ program and change every byte and account. That the offsets agree with Helius's
 own types is tested too. `checks/mutations.allow` lists the planted mistakes
 that make no difference, with the reasons.
 
-**Claimed, and you can't check it here:** that our wallet decides as the model
+**Outside this repository:** that our wallet decides as the model
 does, and keeps to what is said about wallets and relayers below. We test that,
 but the code isn't public.
 
 **Trusted:**
 
-* **Helius, with everything.** Whoever holds the pool's upgrade key could
+* **Helius's pool.** Whoever holds the pool's upgrade key could
   replace it with a program that pays them. Other Helius keys can pause the
   pool or a ring and raise what a transfer costs. The circuits, their setup and
   the encryption are Helius's too.
@@ -72,7 +72,8 @@ but the code isn't public.
 | The wallet's Solana server | The network address, when the wallet is open, and what its public account does |
 | Someone who is paid | Their amount and the transaction. Not who else was paid, or from the chain who paid |
 
-**With few users everyone is a suspect.** No code fixes that.
+**Privacy depends on the number of users.** With few of them, payments are
+easier to link.
 
 A relayer needs no trust with money. It can refuse or delay a payment, but not
 change it: the proof covers the recipient, the amount and the fee.
